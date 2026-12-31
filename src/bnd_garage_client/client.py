@@ -24,6 +24,7 @@ from .const import (
     CMD_PHONE_LOCKOUT,
     CMD_REMOTE_CONTROL_LOCKOUT,
     CMD_STOP,
+    COMMAND_GRACE_SECONDS,
     CONTROL_HEADERS,
     CONTROL_PORT,
     MAX_RATE_LIMIT_WAIT_SECONDS,
@@ -196,18 +197,21 @@ def _device_id_of(entry: dict[str, Any]) -> str | None:
 
 
 def _select_device(
-    devices: list[dict[str, Any]], device_id: str
+    devices: list[dict[str, Any]], device_id: str, only_door: bool
 ) -> dict[str, Any] | None:
     """Pick the entry for `device_id` out of a `devices/fetch` reply.
 
-    A lone entry is taken as the answer to the question asked, whatever ID it
-    carries. With several that say which door they are, only an exact match
-    will do - guessing would report one door's state as another's.
+    An entry that says it is another door is never used: with one of two doors
+    removed, the hub may list just the other. The exception is a lone entry when
+    we only know the one door (`only_door`). There is nothing to mix it up with,
+    and an ID written differently mustn't cost the user their only door.
     """
     ids = [_device_id_of(entry) for entry in devices]
     if device_id in ids:
         return devices[ids.index(device_id)]
-    if len(devices) == 1 or (devices and not any(ids)):
+    if devices and not any(ids):
+        return devices[0]
+    if len(devices) == 1 and only_door:
         return devices[0]
     return None
 
@@ -262,11 +266,18 @@ class HubClient:
         self._session_token = ""
         self._session_secret = ""
         self._session_established_at = 0.0
+        self._wait_until = 0.0
         self._session_lock = asyncio.Lock()
         """A hub with multiple devices shares one HubClient/session across
         several concurrently-polling coordinators - this serializes access to
         the mutable session-negotiation state above, which isn't safe for
         concurrent use otherwise."""
+        self._commands = 0
+        self._no_command = asyncio.Event()
+        self._no_command.set()
+        """Cleared while a command is waiting or being sent: reads give way."""
+        self._read_scope: asyncio.Timeout | None = None
+        """The timeout around the read being sent, for a command to cut short."""
 
     @property
     def devices(self) -> tuple[str, ...]:
@@ -307,10 +318,14 @@ class HubClient:
         reports no position, light or presets.
         """
         request = json.dumps({"deviceId": device_id}, separators=(",", ":"))
-        for message in await self._call("app/res/devices/fetch", request):
+        for message in await self._read("app/res/devices/fetch", request):
             if message.get("processState") != 0:
                 continue
-            entry = _select_device(_message_body(message).get("devices", []), device_id)
+            entry = _select_device(
+                _message_body(message).get("devices", []),
+                device_id,
+                len(self.devices) == 1,
+            )
             if entry is None:
                 continue
             device = entry.get("device", {})
@@ -339,7 +354,7 @@ class HubClient:
         them - used to detect a device added to the hub after pairing.
         """
         request = json.dumps({}, separators=(",", ":"))
-        for message in await self._call("app/res/devices/fetch", request):
+        for message in await self._read("app/res/devices/fetch", request):
             if message.get("processState") != 0:
                 continue
             entries = _message_body(message).get("devices", [])
@@ -353,7 +368,7 @@ class HubClient:
     async def get_hub_info(self) -> HubInfo | None:
         """Fetch the hub's own identity/network info (name, firmware, WiFi, ...)."""
         request = json.dumps({}, separators=(",", ":"))
-        for message in await self._call("app/res/base/info", request):
+        for message in await self._read("app/res/base/info", request):
             if message.get("processState") != 0:
                 continue
             return _hub_info_from_raw(_message_body(message))
@@ -362,7 +377,7 @@ class HubClient:
     async def get_device_logs(self, device_id: str) -> list[ActivityLogEntry]:
         """Fetch one device's full log history (auto-close, faults, etc.)."""
         request = json.dumps({"deviceId": device_id}, separators=(",", ":"))
-        for message in await self._call("app/res/log", request):
+        for message in await self._read("app/res/log", request):
             if message.get("processState") != 0:
                 continue
             return _parse_device_logs(_message_body(message).get("logs", []))
@@ -371,7 +386,7 @@ class HubClient:
     async def get_wifi_diagnostics(self) -> list[WifiSample]:
         """Fetch the hub's recent WiFi signal-strength history."""
         request = json.dumps({}, separators=(",", ":"))
-        for message in await self._call("app/res/network/diagnostics", request):
+        for message in await self._read("app/res/network/diagnostics", request):
             if message.get("processState") != 0:
                 continue
             raw = json.loads(message.get("data", "[]"))
@@ -395,7 +410,7 @@ class HubClient:
             {"deviceId": device_id, field: value},
             separators=(",", ":"),
         )
-        for message in await self._call("app/res/devices/edit", request):
+        for message in await self._command("app/res/devices/edit", request):
             if message.get("processState") == -1:
                 _raise_for_error(message)
 
@@ -458,7 +473,7 @@ class HubClient:
             {"deviceId": device_id, "action": action},
             separators=(",", ":"),
         )
-        messages = await self._call("app/res/action", request)
+        messages = await self._command("app/res/action", request)
         for message in messages:
             state = message.get("processState", -1)
             if state == 1:
@@ -466,7 +481,7 @@ class HubClient:
                 # follow-up poll rather than this response.
                 await asyncio.sleep(1.5)
                 try:
-                    results = await self._call("app/res/messages", "")
+                    results = await self._read("app/res/messages", "")
                 except (AuthenticationError, HubUnreachableError):
                     # Only the outcome is unknown. Raising would report a
                     # command that is being carried out as one that failed.
@@ -518,10 +533,10 @@ class HubClient:
         self._session_token = session_token
         self._session_secret = session_secret
         self._session_established_at = time.monotonic()
-        await self._respect_rate_limit(reply.get("data", {}))
+        self._note_rate_limit(reply.get("data", {}))
 
-    @staticmethod
-    async def _respect_rate_limit(data_field: Any) -> None:
+    def _note_rate_limit(self, data_field: Any) -> None:
+        """Remember how long the hub wants us to wait before the next call."""
         if isinstance(data_field, str):
             try:
                 data_field = json.loads(data_field)
@@ -532,10 +547,11 @@ class HubClient:
         )
         retry_after_ms = (user_access or {}).get("nextAccess") or 0
         remaining = retry_after_ms - int(time.time() * 1000)
-        if remaining > 0:
-            await asyncio.sleep(
-                min(remaining / 1000.0 + 0.1, MAX_RATE_LIMIT_WAIT_SECONDS)
-            )
+        self._wait_until = time.monotonic() + (
+            min(remaining / 1000.0 + 0.1, MAX_RATE_LIMIT_WAIT_SECONDS)
+            if remaining > 0
+            else 0.0
+        )
 
     def _drop_session(self) -> None:
         """Forget the current session, so that the next call starts a new one."""
@@ -544,72 +560,121 @@ class HubClient:
 
     async def _active_session(self) -> tuple[str, str]:
         age = time.monotonic() - self._session_established_at
-        if self._session_token and age < SESSION_LIFETIME_SECONDS:
-            return self._session_token, self._session_secret
-        await self._establish_session()
+        if not self._session_token or age >= SESSION_LIFETIME_SECONDS:
+            await self._establish_session()
+        # Kept apart from establishing the session, so that a read given up
+        # during the wait leaves the rest of it to whichever call comes next.
+        if (remaining := self._wait_until - time.monotonic()) > 0:
+            await asyncio.sleep(remaining)
         return self._session_token, self._session_secret
 
-    async def _call(self, endpoint: str, request_json: str) -> list[dict[str, Any]]:
+    async def _read(self, endpoint: str, request_json: str) -> list[dict[str, Any]]:
+        """Call an endpoint that changes nothing, giving way to any command.
+
+        If a command turns up while the hub is slow to answer, this read is given
+        up and asked again after it. Only reads may go through here, since that
+        repeats them.
+        """
+        while True:
+            await self._no_command.wait()
+            async with self._session_lock:
+                if not self._no_command.is_set():
+                    # A command came along while we waited for the lock.
+                    continue
+                try:
+                    async with asyncio.timeout(None) as self._read_scope:
+                        return await self._request(endpoint, request_json)
+                except TimeoutError:
+                    # Only a command sets a deadline on this scope. The hub's own
+                    # timeouts arrive as HubUnreachableError.
+                    continue
+                finally:
+                    self._read_scope = None
+
+    async def _command(self, endpoint: str, request_json: str) -> list[dict[str, Any]]:
+        """Call an endpoint that changes something, ahead of any read.
+
+        Commands keep their order among themselves: a stop must not overtake an
+        open that hasn't been sent yet. Once started, a command is never cut short.
+        """
+        self._commands += 1
+        self._no_command.clear()
+        if self._read_scope is not None and not self._read_scope.expired():
+            deadline = asyncio.get_running_loop().time() + COMMAND_GRACE_SECONDS
+            already = self._read_scope.when()
+            if already is None or deadline < already:
+                self._read_scope.reschedule(deadline)
+        try:
+            async with self._session_lock:
+                return await self._request(endpoint, request_json)
+        finally:
+            self._commands -= 1
+            if not self._commands:
+                self._no_command.set()
+
+    async def _request(self, endpoint: str, request_json: str) -> list[dict[str, Any]]:
         """POST an encrypted, signed request; retry once if the session was rejected.
 
-        Serialized by `_session_lock` - a multi-device hub shares this one
-        client/session across several coordinators that poll independently,
-        and the session-negotiation state above isn't safe for concurrent use.
+        Only for `_read` and `_command`, which hold `_session_lock` around it - a
+        multi-device hub shares this one client/session across several
+        coordinators that poll independently, and the session-negotiation state
+        above isn't safe for concurrent use.
         """
-        async with self._session_lock:
-            secret = self._credentials.control_secret
+        secret = self._credentials.control_secret
 
-            for attempt_is_retry in (False, True):
-                session_token, session_secret = await self._active_session()
-                timestamp = int(time.time() * 1000)
-                encrypted = encrypt_control(secret, str(timestamp), request_json)
-                signing_input = f"{timestamp}:{encrypted}"
-                body = {
-                    "bsid": self._credentials.hub_id,
-                    "sessionId": session_token,
-                    "time": timestamp,
-                    "data": encrypted,
-                    "processId": "0",
-                    "sessionSig": sign_hmac(session_secret, signing_input),
-                    "phoneSig": sign_hmac(secret, signing_input),
-                    "isEncrypted": True,
-                }
-                try:
-                    async with self._http.post(
-                        f"{self._base_url}/{endpoint}",
-                        headers=CONTROL_HEADERS,
-                        json=body,
-                        timeout=aiohttp.ClientTimeout(total=15),
-                    ) as response:
-                        if response.status == 403 and not attempt_is_retry:
-                            self._drop_session()
-                            continue
-                        if response.status != 200:
-                            # A restarted hub no longer knows this session. Don't
-                            # keep offering it until it would have expired.
-                            self._drop_session()
-                            body_text = await response.text()
-                            raise HubUnreachableError(
-                                f"{endpoint} HTTP {response.status}: {body_text[:120]}"
-                            )
-                        reply = await response.json(content_type=None)
-                        messages = json.loads(reply.get("messages") or "[]")
-                except TimeoutError as err:
-                    raise HubUnreachableError(f"timed out calling {endpoint}") from err
-                except aiohttp.ClientError as err:
-                    raise HubUnreachableError(
-                        f"could not reach hub at {self._host}: {err}"
-                    ) from err
-                except (AttributeError, TypeError, ValueError) as err:
-                    raise HubUnreachableError(
-                        f"hub sent a reply to {endpoint} that could not be understood"
-                    ) from err
+        for attempt_is_retry in (False, True):
+            session_token, session_secret = await self._active_session()
+            timestamp = int(time.time() * 1000)
+            encrypted = encrypt_control(secret, str(timestamp), request_json)
+            signing_input = f"{timestamp}:{encrypted}"
+            body = {
+                "bsid": self._credentials.hub_id,
+                "sessionId": session_token,
+                "time": timestamp,
+                "data": encrypted,
+                "processId": "0",
+                "sessionSig": sign_hmac(session_secret, signing_input),
+                "phoneSig": sign_hmac(secret, signing_input),
+                "isEncrypted": True,
+            }
+            try:
+                async with self._http.post(
+                    f"{self._base_url}/{endpoint}",
+                    headers=CONTROL_HEADERS,
+                    json=body,
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as response:
+                    if response.status == 403:
+                        self._drop_session()
+                        if attempt_is_retry:
+                            break
+                        continue
+                    if response.status != 200:
+                        # A restarted hub no longer knows this session. Don't
+                        # keep offering it until it would have expired.
+                        self._drop_session()
+                        body_text = await response.text()
+                        raise HubUnreachableError(
+                            f"{endpoint} HTTP {response.status}: {body_text[:120]}"
+                        )
+                    reply = await response.json(content_type=None)
+                    messages = json.loads(reply.get("messages") or "[]")
+            except TimeoutError as err:
+                raise HubUnreachableError(f"timed out calling {endpoint}") from err
+            except aiohttp.ClientError as err:
+                raise HubUnreachableError(
+                    f"could not reach hub at {self._host}: {err}"
+                ) from err
+            except (AttributeError, TypeError, ValueError) as err:
+                raise HubUnreachableError(
+                    f"hub sent a reply to {endpoint} that could not be understood"
+                ) from err
 
-                return messages if isinstance(messages, list) else []
+            return messages if isinstance(messages, list) else []
 
-            raise AuthenticationError(
-                f"{endpoint} rejected even after re-establishing a session"
-            )
+        raise AuthenticationError(
+            f"{endpoint} rejected even after re-establishing a session"
+        )
 
 
 def _raise_for_error(message: dict[str, Any]) -> None:

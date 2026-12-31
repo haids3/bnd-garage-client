@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from typing import Any, Self
 from unittest.mock import patch
 
@@ -18,7 +19,13 @@ import aiohttp
 import pytest
 
 from bnd_garage_client.client import HubClient
-from bnd_garage_client.const import MAX_RATE_LIMIT_WAIT_SECONDS
+from bnd_garage_client.const import (
+    CMD_CLOSE,
+    CMD_OPEN,
+    CMD_STOP,
+    MAX_RATE_LIMIT_WAIT_SECONDS,
+)
+from bnd_garage_client.crypto import decrypt_control
 from bnd_garage_client.errors import (
     AuthenticationError,
     HubCommandError,
@@ -155,6 +162,23 @@ def test_missing_position_is_unknown() -> None:
     assert run(hub, status).state is DoorState.UNKNOWN
 
 
+def test_removed_door_does_not_show_the_other_doors_state() -> None:
+    """Test the one door left on a hub isn't taken for the one that was removed."""
+
+    async def _run(*known: str) -> HubStatus:
+        hub = FakeHub(
+            Reply(CONNECTED), messages(message({"devices": [door("door1", 100)]}))
+        )
+        credentials = replace(CREDENTIALS, devices=known)
+        client = HubClient("192.0.2.10", credentials, session=hub)  # type: ignore[arg-type]
+        return await client.get_status("door2")
+
+    with pytest.raises(HubUnreachableError):
+        asyncio.run(_run("door1", "door2"))
+    # With only one door known there is nothing to mix it up with.
+    assert asyncio.run(_run("door2")).state is DoorState.OPEN
+
+
 def test_status_picks_the_requested_door() -> None:
     """Test one door's state is never reported as another's."""
     both = {"devices": [door("door2", 0), door("door1", 100)]}
@@ -212,7 +236,7 @@ def test_rate_limit_wait_is_capped(slept: list[float]) -> None:
     connected = {**CONNECTED, "data": {"userAccess": {"nextAccess": tomorrow}}}
     hub = FakeHub(Reply(connected), messages(message({"devices": [door("door1", 0)]})))
     assert run(hub, status).state is DoorState.CLOSED
-    assert slept == [MAX_RATE_LIMIT_WAIT_SECONDS]
+    assert slept == [pytest.approx(MAX_RATE_LIMIT_WAIT_SECONDS, abs=0.5)]
 
 
 @pytest.mark.parametrize(
@@ -275,6 +299,243 @@ def test_rejected_credentials_are_an_authentication_error() -> None:
     """Test a refused connect is told apart from an unreachable hub."""
     with pytest.raises(AuthenticationError):
         run(FakeHub(Reply(status=403)), status)
+
+
+def test_fresh_session_rejected_too_is_an_authentication_error() -> None:
+    """Test a hub that takes the connect but no call isn't called unreachable."""
+    rejected = Reply(status=403)
+    hub = FakeHub(Reply(CONNECTED), rejected, Reply(CONNECTED), rejected)
+    with pytest.raises(AuthenticationError):
+        run(hub, status)
+
+
+class DoorHub:
+    """A hub that can take its time, recording what reached it and when.
+
+    `slow` holds, per endpoint, how long each next request takes to answer.
+    """
+
+    def __init__(self, **slow: list[float]) -> None:
+        self.slow = slow
+        self.commands: list[tuple[int, float]] = []
+        self.calls: list[str] = []
+        self.answered: list[str] = []
+        self.at_once = 0
+        self.most_at_once = 0
+        self.connected: dict[str, Any] = CONNECTED
+
+    def post(self, url: str, json: dict[str, Any], **_: object) -> SlowReply:
+        return SlowReply(self, url.split("/")[-1], json)
+
+
+class SlowReply(Reply):
+    """A reply that arrives when the hub gets round to it."""
+
+    def __init__(self, hub: DoorHub, name: str, body: dict[str, Any]) -> None:
+        super().__init__()
+        self._hub, self._name, self._request = hub, name, body
+
+    async def __aenter__(self) -> Self:
+        hub, loop = self._hub, asyncio.get_running_loop()
+        hub.calls.append(self._name)
+        state = 0
+        if self._name == "action":
+            request = json.loads(
+                decrypt_control(
+                    CREDENTIALS.control_secret,
+                    str(self._request["time"]),
+                    self._request["data"],
+                )
+            )
+            hub.commands.append((request["action"]["cmd"], loop.time()))
+            state = 1
+        delays = hub.slow.get(self._name, [])
+        hub.at_once += 1
+        hub.most_at_once = max(hub.most_at_once, hub.at_once)
+        try:
+            await REAL_SLEEP(delays.pop(0) if delays else 0)
+        finally:
+            hub.at_once -= 1
+        hub.answered.append(self._name)
+        self._body = (
+            hub.connected
+            if self._name == "connect"
+            else {
+                "messages": json.dumps(
+                    [message({"devices": [door("door1", 0)]}, state=state)]
+                )
+            }
+        )
+        return self
+
+
+REAL_SLEEP = asyncio.sleep
+HANGS = 15.0
+
+
+class FastLoop(asyncio.SelectorEventLoop):
+    """An event loop whose clock jumps to the next timer, so nothing waits."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._now = 0.0
+
+    def time(self) -> float:
+        return self._now
+
+    def _run_once(self) -> None:
+        if not self._ready and self._scheduled:
+            self._now = max(self._now, self._scheduled[0].when())
+        super()._run_once()  # type: ignore[misc]
+
+
+def simulate(
+    hub: DoorHub, scenario: Callable[[HubClient], Awaitable[None]]
+) -> HubClient:
+    """Run a scenario against a slow hub, on a clock that needs no waiting."""
+
+    async def _run() -> HubClient:
+        client = HubClient("192.0.2.10", CREDENTIALS, session=hub)  # type: ignore[arg-type]
+        await scenario(client)
+        return client
+
+    with (
+        asyncio.Runner(loop_factory=FastLoop) as runner,
+        patch("bnd_garage_client.client.asyncio.sleep", REAL_SLEEP),
+        patch(
+            "bnd_garage_client.client.time.monotonic",
+            lambda: 1000 + runner.get_loop().time(),
+        ),
+    ):
+        return runner.run(_run())
+
+
+@pytest.mark.parametrize(
+    ("slow", "within"),
+    [
+        pytest.param({"fetch": [HANGS]}, 2.0, id="status-hangs"),
+        pytest.param({"connect": [HANGS]}, 2.0, id="connect-hangs"),
+        pytest.param({"fetch": [HANGS, HANGS, HANGS]}, 2.0, id="hub-stays-slow"),
+        pytest.param({"fetch": [0.3]}, 0.4, id="healthy-hub"),
+    ],
+)
+def test_stop_does_not_wait_out_a_slow_status_request(
+    slow: dict[str, list[float]], within: float
+) -> None:
+    """Test a stop pressed while status requests are pending gets through."""
+    hub = DoorHub(**slow)
+
+    async def _scenario(client: HubClient) -> None:
+        polls = [asyncio.create_task(client.get_status("door1")) for _ in range(3)]
+        await REAL_SLEEP(0.1)
+        pressed = asyncio.get_running_loop().time()
+        await client.stop_door("door1")
+        ((command, sent),) = hub.commands
+        assert command == CMD_STOP
+        assert sent - pressed <= within
+        # The polls that gave way are answered in the end, not failed.
+        for poll in polls:
+            assert (await poll).state is DoorState.CLOSED
+
+    simulate(hub, _scenario)
+    assert hub.most_at_once == 1
+
+
+def test_healthy_read_is_not_cut_short_by_a_command() -> None:
+    """Test a command waits for an answer that is about to arrive."""
+    hub = DoorHub(fetch=[0.9])
+
+    async def _scenario(client: HubClient) -> None:
+        poll = asyncio.create_task(client.get_status("door1"))
+        await REAL_SLEEP(0.1)
+        await client.stop_door("door1")
+        await poll
+
+    simulate(hub, _scenario)
+    assert hub.calls.count("fetch") == 1
+
+
+def test_commands_keep_their_order_and_are_sent_once() -> None:
+    """Test a stop can't overtake the open before it, which would then still run."""
+    hub = DoorHub(fetch=[HANGS], action=[5.0, 5.0, 5.0])
+
+    async def _scenario(client: HubClient) -> None:
+        poll = asyncio.create_task(client.get_status("door1"))
+        await REAL_SLEEP(0.1)
+        commands = []
+        for command in (client.open_door, client.stop_door, client.close_door):
+            commands.append(asyncio.create_task(command("door1")))
+            await REAL_SLEEP(0.1)
+        await asyncio.gather(poll, *commands)
+
+    simulate(hub, _scenario)
+    assert [command for command, _ in hub.commands] == [CMD_OPEN, CMD_STOP, CMD_CLOSE]
+    assert hub.most_at_once == 1
+
+
+def test_stop_during_the_follow_up_of_a_slow_open() -> None:
+    """Test the wait for an open's outcome gives way without repeating the open."""
+    hub = DoorHub(messages=[HANGS])
+
+    async def _scenario(client: HubClient) -> None:
+        opening = asyncio.create_task(client.open_door("door1"))
+        await REAL_SLEEP(2.0)
+        pressed = asyncio.get_running_loop().time()
+        await client.stop_door("door1")
+        assert hub.commands[-1][1] - pressed <= 2.0
+        await opening
+
+    simulate(hub, _scenario)
+    assert [command for command, _ in hub.commands] == [CMD_OPEN, CMD_STOP]
+
+
+def test_read_given_up_while_connecting_leaves_no_half_session() -> None:
+    """Test the command that takes over sets up a session of its own."""
+    hub = DoorHub(connect=[HANGS])
+
+    async def _scenario(client: HubClient) -> None:
+        poll = asyncio.create_task(client.get_status("door1"))
+        await REAL_SLEEP(0.1)
+        await client.stop_door("door1")
+        await poll
+
+    simulate(hub, _scenario)
+    assert hub.calls[:3] == ["connect", "connect", "action"]
+    assert hub.calls.count("connect") == 2
+
+
+def test_wait_asked_for_by_the_hub_is_kept_by_the_command() -> None:
+    """Test cutting a read short doesn't skip the wait the hub asked for."""
+    hub = DoorHub()
+    soon = int(time.time() * 1000) + 5000
+    hub.connected = {**CONNECTED, "data": {"userAccess": {"nextAccess": soon}}}
+
+    async def _scenario(client: HubClient) -> None:
+        poll = asyncio.create_task(client.get_status("door1"))
+        await REAL_SLEEP(0.1)
+        await client.stop_door("door1")
+        assert hub.commands[0][1] == pytest.approx(5.1, abs=1.0)
+        await poll
+
+    simulate(hub, _scenario)
+    assert hub.calls.count("connect") == 1
+
+
+def test_cancelled_calls_leave_the_client_usable() -> None:
+    """Test a command or read that is cancelled doesn't block those after it."""
+    hub = DoorHub(fetch=[HANGS], action=[HANGS])
+
+    async def _scenario(client: HubClient) -> None:
+        for call in (client.get_status("door1"), client.open_door("door1")):
+            task = asyncio.create_task(call)
+            await REAL_SLEEP(1.5)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        assert (await client.get_status("door1")).state is DoorState.CLOSED
+
+    simulate(hub, _scenario)
+    assert [command for command, _ in hub.commands] == [CMD_OPEN]
 
 
 def test_secrets_stay_out_of_repr() -> None:

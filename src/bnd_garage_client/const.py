@@ -48,6 +48,13 @@ etc; status reads still work). Uses the >=256 `action.base` encoding, not
 `action.cmd` - see `_action_for_command`. Live-tested: turning it back off
 is never itself blocked by the lockout, so there's no bricking risk."""
 
+COMMAND_GRACE_SECONDS = 1.0
+"""How long a command lets a read that is already with the hub finish.
+
+A healthy hub answers well within this, on a connection that can then be used
+again. A read that takes longer is given up, and asked again after the command,
+so that a stop doesn't have to wait for its timeout."""
+
 PERCENT_OPEN_MIN = 5
 PERCENT_OPEN_MAX = 95
 PERCENT_OPEN_STEP = 5
