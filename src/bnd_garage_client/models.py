@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 
 
@@ -15,12 +15,15 @@ class Credentials:
     those fields existed only support the control API (open/close/stop/
     status), not the SDK protocol's wider RPC surface. Re-pairing populates
     them.
+
+    The secret fields are left out of `repr()`, so that logging a Credentials
+    object by accident doesn't give away control of the door.
     """
 
     hub_id: str
     phone_id: str
-    phone_password: str
-    control_secret: str
+    phone_password: str = field(repr=False)
+    control_secret: str = field(repr=False)
     """The secret issued during initial cloud registration.
 
     A newer secret is derived later in the pairing flow via an ECDH exchange,
@@ -28,21 +31,21 @@ class Credentials:
     encrypting runtime control calls - passing the ECDH-derived value instead
     makes the hub reject every call with a generic security error.
     """
-    user_password: str
+    user_password: str = field(repr=False)
     devices: tuple[str, ...]
     """Every device ID this phone has access to under the paired hub - a hub
     with multiple door openers grants one set of credentials control over
     all of them, distinguished per-call by which device ID is passed."""
-    rsa_key_der_b64: str = ""
+    rsa_key_der_b64: str = field(default="", repr=False)
     """Base64 PKCS8 DER-encoded RSA private key registered with the hub
     during pairing's key-upgrade step. Required to sign any SDK-protocol
     call (`sdk_client.py`) made after the pairing session ends - empty for
     credentials paired before SDK-protocol support existed."""
-    sdk_phone_password: str = ""
+    sdk_phone_password: str = field(default="", repr=False)
     """The phone password the SDK protocol's `auth` RPC expects, set once
     during pairing's key-upgrade step. Distinct from `phone_password`, which
     is the control API's own credential."""
-    sdk_secret: str = ""
+    sdk_secret: str = field(default="", repr=False)
     """AES key material for the SDK protocol - the ECDH-upgraded secret from
     pairing's key-upgrade step, distinct from `control_secret`. Required
     alongside `rsa_key_der_b64` to make any SDK-protocol call."""

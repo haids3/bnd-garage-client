@@ -17,7 +17,7 @@ import json
 import re
 import secrets
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import aiohttp
 from cryptography.hazmat.primitives import hashes, serialization
@@ -57,8 +57,8 @@ _P256_SPKI_PREFIX = bytes.fromhex(
 class _MigratedSecret:
     """Result of the RSA/ECDH key upgrade step: a fresh key pair and secret."""
 
-    private_key_der_b64: str
-    secret: str
+    private_key_der_b64: str = field(repr=False)
+    secret: str = field(repr=False)
 
 
 class PairingSession:
@@ -112,12 +112,16 @@ class PairingSession:
             _cleared, discovered = await self._clear_password_expiry(
                 migrated, session_key, user_password, user_id, pairing_password
             )
-            device_ids = device_ids or discovered
+            device_ids = _merge_device_ids(device_ids, discovered)
 
-        if not device_ids:
-            device_ids = await self._discover_device_ids(
+        # A pairing reply loses its first block to decryption, which leaves only
+        # the first door's ID readable - so always ask the hub for the full list.
+        device_ids = _merge_device_ids(
+            device_ids,
+            await self._discover_device_ids(
                 phone_password, user_password, control_secret
-            )
+            ),
+        )
         if not device_ids:
             raise PairingError("could not determine this hub's controllable device IDs")
 
@@ -366,7 +370,7 @@ class PairingSession:
     async def _discover_device_ids(
         self, phone_password: str, user_password: str, control_secret: str
     ) -> tuple[str, ...]:
-        """Falls back to listing devices when nothing else yielded device ids."""
+        """List every device ID the new phone can control, () if that fails."""
         try:
             async with self._session.post(
                 f"{self._url(_CONTROL_PORT)}/app/connect",
@@ -383,7 +387,9 @@ class PairingSession:
                 if response.status != 200:
                     return ()
                 connection = await response.json(content_type=None)
-        except (TimeoutError, aiohttp.ClientError):
+                session_id = connection["sessionId"]
+                session_secret = connection["sessionSecret"]
+        except (TimeoutError, aiohttp.ClientError, KeyError, TypeError, ValueError):
             return ()
 
         timestamp = int(time.time() * 1000)
@@ -397,11 +403,11 @@ class PairingSession:
                 timeout=aiohttp.ClientTimeout(total=15),
                 json={
                     "bsid": self.hub_id,
-                    "sessionId": connection["sessionId"],
+                    "sessionId": session_id,
                     "time": timestamp,
                     "data": encrypted,
                     "processId": "0",
-                    "sessionSig": sign_hmac(connection["sessionSecret"], signing_input),
+                    "sessionSig": sign_hmac(session_secret, signing_input),
                     "phoneSig": sign_hmac(control_secret, signing_input),
                     "isEncrypted": True,
                 },
@@ -409,9 +415,15 @@ class PairingSession:
                 if response.status != 200:
                     return ()
                 messages = json.loads(
-                    (await response.json(content_type=None)).get("messages", "[]")
+                    (await response.json(content_type=None)).get("messages") or "[]"
                 )
-        except (TimeoutError, aiohttp.ClientError, ValueError):
+        except (
+            TimeoutError,
+            aiohttp.ClientError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ):
             return ()
 
         found: list[str] = []
@@ -431,6 +443,11 @@ class PairingSession:
                     found.append(str(device_id))
 
         return tuple(found)
+
+
+def _merge_device_ids(*groups: tuple[str, ...]) -> tuple[str, ...]:
+    """Combine device ID lists, first seen first, without repeats."""
+    return tuple(dict.fromkeys(device_id for group in groups for device_id in group))
 
 
 def _device_ids_from_payload(data: dict) -> tuple[str, ...]:

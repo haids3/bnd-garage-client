@@ -26,6 +26,7 @@ from .const import (
     CMD_STOP,
     CONTROL_HEADERS,
     CONTROL_PORT,
+    MAX_RATE_LIMIT_WAIT_SECONDS,
     PERCENT_OPEN_CMD_BASE,
     PERCENT_OPEN_MAX,
     PERCENT_OPEN_MIN,
@@ -187,6 +188,41 @@ def _percent_open_command(percent: int) -> int:
     return PERCENT_OPEN_CMD_BASE + percent // PERCENT_OPEN_STEP
 
 
+def _device_id_of(entry: dict[str, Any]) -> str | None:
+    """Return the device ID of one `app/res/devices/fetch` entry, if it has one."""
+    device = entry.get("device", {})
+    device_id = entry.get("deviceId") or device.get("deviceId") or device.get("id")
+    return str(device_id) if device_id else None
+
+
+def _select_device(
+    devices: list[dict[str, Any]], device_id: str
+) -> dict[str, Any] | None:
+    """Pick the entry for `device_id` out of a `devices/fetch` reply.
+
+    A lone entry is taken as the answer to the question asked, whatever ID it
+    carries. With several that say which door they are, only an exact match
+    will do - guessing would report one door's state as another's.
+    """
+    ids = [_device_id_of(entry) for entry in devices]
+    if device_id in ids:
+        return devices[ids.index(device_id)]
+    if len(devices) == 1 or (devices and not any(ids)):
+        return devices[0]
+    return None
+
+
+def _message_body(message: dict[str, Any]) -> dict[str, Any]:
+    """Decode a reply message's `data` field, itself a JSON object in a string."""
+    try:
+        body = json.loads(message.get("data") or "{}")
+    except (TypeError, ValueError) as err:
+        raise HubUnreachableError(
+            "hub sent a reply that could not be understood"
+        ) from err
+    return body if isinstance(body, dict) else {}
+
+
 def _parse_wifi_diagnostics(samples: list[dict[str, Any]]) -> list[WifiSample]:
     """Parse `app/res/network/diagnostics`'s `{x, y}` sample array.
 
@@ -264,23 +300,28 @@ class HubClient:
         await self._establish_session()
 
     async def get_status(self, device_id: str) -> HubStatus:
-        """Fetch one device's current status: door position/rate plus any features."""
+        """Fetch one device's current status: door position/rate plus any features.
+
+        Raises HubUnreachableError if the reply holds no status for the device.
+        An empty snapshot would be indistinguishable from a door that really
+        reports no position, light or presets.
+        """
         request = json.dumps({"deviceId": device_id}, separators=(",", ":"))
         for message in await self._call("app/res/devices/fetch", request):
             if message.get("processState") != 0:
                 continue
-            body = json.loads(message.get("data", "{}"))
-            devices = body.get("devices", [])
-            if not devices:
+            entry = _select_device(_message_body(message).get("devices", []), device_id)
+            if entry is None:
                 continue
-            device = devices[0].get("device", {})
-            presets, toggles = _split_features(devices[0].get("aux", []))
+            device = entry.get("device", {})
+            position = device.get("position")
+            presets, toggles = _split_features(entry.get("aux", []))
             light, auxiliary, remote_control_lockout, phone_lockout = toggles
-            activity = _parse_activity(devices[0].get("log", {}))
+            activity = _parse_activity(entry.get("log", {}))
             return status_from_raw(
-                position=device.get("position", -1),
-                rate=device.get("rate", 0),
-                name=devices[0].get("name", ""),
+                position=position if position is not None else -1,
+                rate=device.get("rate") or 0,
+                name=entry.get("name", ""),
                 presets=presets,
                 light=light,
                 auxiliary=auxiliary,
@@ -288,7 +329,7 @@ class HubClient:
                 remote_control_lockout=remote_control_lockout,
                 phone_lockout=phone_lockout,
             )
-        return status_from_raw(position=-1, rate=0)
+        raise HubUnreachableError("hub returned no status for this device")
 
     async def get_device_ids(self) -> tuple[str, ...]:
         """Fetch every device ID this phone currently has access to on the hub.
@@ -301,16 +342,12 @@ class HubClient:
         for message in await self._call("app/res/devices/fetch", request):
             if message.get("processState") != 0:
                 continue
-            body = json.loads(message.get("data", "{}"))
-            found: list[str] = []
-            for entry in body.get("devices", []):
-                device = entry.get("device", {})
-                device_id = (
-                    entry.get("deviceId") or device.get("deviceId") or device.get("id")
-                )
-                if device_id:
-                    found.append(str(device_id))
-            return tuple(found)
+            entries = _message_body(message).get("devices", [])
+            return tuple(
+                device_id
+                for entry in entries
+                if (device_id := _device_id_of(entry)) is not None
+            )
         return ()
 
     async def get_hub_info(self) -> HubInfo | None:
@@ -319,7 +356,7 @@ class HubClient:
         for message in await self._call("app/res/base/info", request):
             if message.get("processState") != 0:
                 continue
-            return _hub_info_from_raw(json.loads(message.get("data", "{}")))
+            return _hub_info_from_raw(_message_body(message))
         return None
 
     async def get_device_logs(self, device_id: str) -> list[ActivityLogEntry]:
@@ -328,8 +365,7 @@ class HubClient:
         for message in await self._call("app/res/log", request):
             if message.get("processState") != 0:
                 continue
-            body = json.loads(message.get("data", "{}"))
-            return _parse_device_logs(body.get("logs", []))
+            return _parse_device_logs(_message_body(message).get("logs", []))
         return []
 
     async def get_wifi_diagnostics(self) -> list[WifiSample]:
@@ -412,6 +448,10 @@ class HubClient:
         Codes >= 256 (e.g. the phone-lockout toggle) don't fit in the
         `action.cmd` field the hub expects for everything else - the vendor
         SDK splits them into `action.base = command - 256` instead.
+
+        Never sent twice: only a call the hub rejected outright (HTTP 403,
+        before acting on it) is repeated. An error after the hub has accepted
+        the command is not raised, since the door is already moving by then.
         """
         action = _action_for_command(command)
         request = json.dumps(
@@ -425,7 +465,13 @@ class HubClient:
                 # Accepted but still processing - the result lands in a
                 # follow-up poll rather than this response.
                 await asyncio.sleep(1.5)
-                for polled in await self._call("app/res/messages", ""):
+                try:
+                    results = await self._call("app/res/messages", "")
+                except (AuthenticationError, HubUnreachableError):
+                    # Only the outcome is unknown. Raising would report a
+                    # command that is being carried out as one that failed.
+                    return
+                for polled in results:
                     if polled.get("processState") == -1:
                         _raise_for_error(polled)
                 return
@@ -454,6 +500,8 @@ class HubClient:
                         f"connect failed: HTTP {response.status} {body[:150]}"
                     )
                 reply = await response.json(content_type=None)
+                session_token = reply["sessionId"]
+                session_secret = reply["sessionSecret"]
         except TimeoutError as err:
             raise HubUnreachableError(
                 f"timed out connecting to hub at {self._host}"
@@ -462,9 +510,13 @@ class HubClient:
             raise HubUnreachableError(
                 f"could not reach hub at {self._host}: {err}"
             ) from err
+        except (KeyError, TypeError, ValueError) as err:
+            raise HubUnreachableError(
+                "hub sent a connect reply that could not be understood"
+            ) from err
 
-        self._session_token = reply["sessionId"]
-        self._session_secret = reply["sessionSecret"]
+        self._session_token = session_token
+        self._session_secret = session_secret
         self._session_established_at = time.monotonic()
         await self._respect_rate_limit(reply.get("data", {}))
 
@@ -475,10 +527,20 @@ class HubClient:
                 data_field = json.loads(data_field)
             except ValueError:
                 data_field = {}
-        retry_after_ms = (data_field or {}).get("userAccess", {}).get("nextAccess", 0)
+        user_access = (
+            data_field.get("userAccess") if isinstance(data_field, dict) else None
+        )
+        retry_after_ms = (user_access or {}).get("nextAccess") or 0
         remaining = retry_after_ms - int(time.time() * 1000)
         if remaining > 0:
-            await asyncio.sleep(remaining / 1000.0 + 0.1)
+            await asyncio.sleep(
+                min(remaining / 1000.0 + 0.1, MAX_RATE_LIMIT_WAIT_SECONDS)
+            )
+
+    def _drop_session(self) -> None:
+        """Forget the current session, so that the next call starts a new one."""
+        self._session_token = ""
+        self._session_established_at = 0.0
 
     async def _active_session(self) -> tuple[str, str]:
         age = time.monotonic() - self._session_established_at
@@ -520,23 +582,30 @@ class HubClient:
                         timeout=aiohttp.ClientTimeout(total=15),
                     ) as response:
                         if response.status == 403 and not attempt_is_retry:
-                            self._session_token = ""
-                            self._session_established_at = 0.0
+                            self._drop_session()
                             continue
                         if response.status != 200:
+                            # A restarted hub no longer knows this session. Don't
+                            # keep offering it until it would have expired.
+                            self._drop_session()
                             body_text = await response.text()
                             raise HubUnreachableError(
                                 f"{endpoint} HTTP {response.status}: {body_text[:120]}"
                             )
                         reply = await response.json(content_type=None)
+                        messages = json.loads(reply.get("messages") or "[]")
                 except TimeoutError as err:
                     raise HubUnreachableError(f"timed out calling {endpoint}") from err
                 except aiohttp.ClientError as err:
                     raise HubUnreachableError(
                         f"could not reach hub at {self._host}: {err}"
                     ) from err
+                except (AttributeError, TypeError, ValueError) as err:
+                    raise HubUnreachableError(
+                        f"hub sent a reply to {endpoint} that could not be understood"
+                    ) from err
 
-                return json.loads(reply.get("messages", "[]"))
+                return messages if isinstance(messages, list) else []
 
             raise AuthenticationError(
                 f"{endpoint} rejected even after re-establishing a session"

@@ -41,13 +41,19 @@ def _read_hub_id(host: str, port: int, timeout: float) -> str:
             context.wrap_socket(raw_socket) as tls_socket,
         ):
             cert_der = tls_socket.getpeercert(binary_form=True)
-    except OSError as err:
+    except (OSError, UnicodeError) as err:
+        # UnicodeError: `host` can't be a hostname at all, e.g. an empty label.
         raise HubUnreachableError(f"could not connect to {host}:{port}: {err}") from err
 
     if not cert_der:
         raise HubUnreachableError(f"hub at {host}:{port} presented no certificate")
 
-    certificate = x509.load_der_x509_certificate(cert_der)
+    try:
+        certificate = x509.load_der_x509_certificate(cert_der)
+    except ValueError as err:
+        raise HubUnreachableError(
+            f"{host}:{port} presented a certificate that could not be read"
+        ) from err
     common_names = certificate.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)
     if not common_names:
         raise HubUnreachableError("hub certificate has no Common Name (hub ID)")

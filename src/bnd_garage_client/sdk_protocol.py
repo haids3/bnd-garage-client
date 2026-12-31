@@ -12,7 +12,7 @@ import ssl
 import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import aiohttp
@@ -38,10 +38,10 @@ class SdkConnection:
     host: str
     hub_id: str
     phone_id: str
-    rsa_key_der_b64: str
+    rsa_key_der_b64: str = field(repr=False)
     """Base64 PKCS8 DER-encoded RSA private key signing every request's
     `signature` field - registered with the hub during pairing."""
-    secret: str
+    secret: str = field(repr=False)
     """AES key material for `encrypt_pairing`/`decrypt_pairing_reply` - the
     ECDH-upgraded secret from pairing's key-upgrade step."""
 

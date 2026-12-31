@@ -21,6 +21,13 @@ CONTROL_HEADERS = {
 SESSION_LIFETIME_SECONDS = 120
 """The hub expires a control-API session after roughly this long."""
 
+MAX_RATE_LIMIT_WAIT_SECONDS = 10
+"""Upper bound on honouring the hub's `nextAccess` time before a call.
+
+`nextAccess` is an absolute time on the hub's own clock, so a hub whose clock
+runs ahead of ours would otherwise look like an hours-long rate limit - and
+the wait holds up every other call to the hub."""
+
 CMD_OPEN = 2
 CMD_STOP = 3
 CMD_CLOSE = 4
